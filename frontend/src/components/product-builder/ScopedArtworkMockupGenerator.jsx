@@ -2,9 +2,9 @@ import React, { useMemo, useState } from "react";
 import { RefreshCw, CheckCircle2, AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
 import { http, assetUrl } from "../../lib/api";
-import { resolveEffectiveProductionSetup, activeTemplatePrintAreas, activeTemplateScreens } from "../../lib/templateProductionResolver";
+import { buildScopeTargets, generatedScopeRow, getColourLabel, replaceGeneratedMockups } from "./scopeMockupTargets";
 import { normalisePrintAreaGeometry, traceCanvasPrintAreaPath } from "../../lib/printAreaGeometry";
-import { asArray, getAreaPreviewImage, getVariationColour, getVariationLabel } from "./productBuilderUtils";
+import { asArray, getVariationColour, getVariationLabel } from "./productBuilderUtils";
 import { resolveArtworkMockupBox } from "./productBuilderMockupGeometry";
 
 const text = (value) => String(value ?? "").trim();
@@ -12,31 +12,6 @@ const normalise = (value) => text(value).toLowerCase().replace(/[^a-z0-9]+/g, "-
 
 function getColourKey(variation = {}) {
   return normalise(getVariationColour(variation) || "default");
-}
-
-function getColourLabel(variation = {}) {
-  return text(getVariationColour(variation) || "Default");
-}
-
-const screenKeys = (screen = {}) => [
-  screen.id,
-  screen.view_key,
-  screen.view,
-  screen.screen_view,
-  screen.name,
-].filter(Boolean).map(normalise);
-
-const areaKeys = (area = {}) => [
-  area.id,
-  area.area_key,
-  area.view_key,
-  area.screen_view,
-  area.name,
-].filter(Boolean).map(normalise);
-
-function sameSemantic(a, b) {
-  const wanted = new Set(screenKeys(a));
-  return screenKeys(b).some((key) => wanted.has(key));
 }
 
 function loadImage(src) {
@@ -144,105 +119,8 @@ function drawText(ctx, area, slot, width, height) {
   return true;
 }
 
-function findArea(areas, slot) {
-  const exact = asArray(areas).find((area) => text(area.id) === text(slot?.print_area_id));
-  if (exact) return exact;
-  const wanted = new Set(areaKeys(slot));
-  return asArray(areas).find((area) => areaKeys(area).some((key) => wanted.has(key))) || null;
-}
-
-function findVariationPrintAreas(template, variation) {
-  return activeTemplatePrintAreas(template, variation);
-}
-
-function findScreen(printAreas, area, template) {
-  const screens = asArray(template?.mockup_screens).filter((screen) => screen?.id);
-  return screens.find((screen) => text(screen.id) === text(area?.screen_id))
-    || screens.find((screen) => sameSemantic(screen, area))
-    || null;
-}
-
-function getArtworkSlots(group) {
-  return asArray(group?.artworks).filter((slot) => {
-    if (!slot) return false;
-    if (slot.status === "archived" || slot.archived || slot.deleted || slot.disabled === true || slot.enabled === false) return false;
-    return Boolean(slot?.original_url || slot?.text_layer || slot?.text_content)
-      && Boolean(slot?.print_area_id || slot?.area_key || slot?.view_key || slot?.screen_view);
-  });
-}
-
-/**
- * A mockup is required only where the artwork scope actually has an active
- * artwork layer assigned to a print area on a template view.
- *
- * The generation unit is:
- *   artwork scope × colour × active artwork view
- *
- * Size is deliberately NOT part of the generation unit. If a scope contains
- * Red XS through Red 3XL, all of those variations use one Red representative
- * base view. If five colours are selected and only Front has artwork, this
- * produces exactly five images.
- */
-function buildScopeTargets(template, scopedVariations, group) {
-  const slots = getArtworkSlots(group);
-  if (!slots.length) return [];
-
-  // One real template variation per colour. The representative keeps the
-  // actual colour-specific base image while collapsing size-only combinations.
-  const representatives = new Map();
-  asArray(scopedVariations).forEach((variation) => {
-    const key = getColourKey(variation);
-    if (!representatives.has(key)) representatives.set(key, variation);
-  });
-
-  const targets = [];
-
-  representatives.forEach((variation) => {
-    const printAreas = findVariationPrintAreas(template, variation);
-    const activeViews = new Map();
-
-    // IMPORTANT: do not use every template screen. A screen is eligible only
-    // when an actual artwork slot resolves to a print area on that screen.
-    slots.forEach((slot) => {
-      const area = findArea(printAreas, slot);
-      if (!area || !area.screen_id) return;
-      const screen = findScreen(printAreas, area, template);
-      if (!screen) return;
-      const viewKey = normalise(screen.view_key || screen.screen_view || screen.name || screen.id);
-      if (!activeViews.has(viewKey)) activeViews.set(viewKey, { screen, area });
-    });
-
-    activeViews.forEach(({ screen, area }) => {
-      targets.push({ variation, screen, area });
-    });
-  });
-
-  return targets;
-}
-
-async function generateScopeView(template, variation, group, target) {
-  const printAreas = findVariationPrintAreas(template, variation);
-  const screen = target.screen;
-  const area = findArea(printAreas, target.area) || target.area;
-  if (!area || !screen) return null;
-
-  const slots = getArtworkSlots(group).filter((slot) => {
-    const slotArea = findArea(printAreas, slot);
-    return slotArea
-      && (text(slotArea.id) === text(area.id)
-        || text(slotArea.screen_id) === text(area.screen_id));
-  });
-  if (!slots.length) return null;
-
-  const setup = resolveEffectiveProductionSetup(template, variation, {
-    screen,
-    area,
-    defaultPrintArea: area,
-  });
-  const baseUrl = setup.viewImageUrl
-    || setup.imageUrl
-    || getAreaPreviewImage(template, area, variation.id);
-
+async function generateScopeView(variation, group, target) {
+  const { screen, baseUrl, layers } = target;
   if (!baseUrl) {
     throw new Error(`No base mockup image is available for ${getVariationLabel(variation)} / ${screen.name || screen.view_key || "view"}`);
   }
@@ -254,38 +132,18 @@ async function generateScopeView(template, variation, group, target) {
   const ctx = canvas.getContext("2d");
   ctx.drawImage(base, 0, 0, canvas.width, canvas.height);
 
-  for (const slot of slots) {
-    const slotArea = findArea(printAreas, slot) || area;
+  for (const { slot, area: slotArea } of layers) {
     if (slot.original_url) drawArtwork(ctx, await loadImage(slot.original_url), slotArea, slot, canvas.width, canvas.height);
     if (slot.text_layer || slot.text_content) drawText(ctx, slotArea, slot, canvas.width, canvas.height);
   }
 
   const viewKey = screen.view_key || screen.screen_view || screen.name || screen.id;
-  const safe = `${group.label || group.id}-${getColourLabel(variation)}-${viewKey}`
+  const safe = `${group.label || group.id}-${getColourLabel(variation)}-${variation.id}-${screen.id}-${viewKey}`
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-");
   const imageUrl = await uploadCanvas(canvas, `artwork-scope-mockup-${safe}.png`);
-  const scopedIds = asArray(group.variation_ids);
 
-  return {
-    id: `scope-mockup-${group.id}-${variation.id}-${screen.id || normalise(viewKey)}`,
-    variation_id: variation.id,
-    variation_ids: scopedIds.length ? scopedIds : [variation.id],
-    variation_label: `${group.label || "Artwork scope"} — ${getColourLabel(variation)}`,
-    variation_colour: getColourLabel(variation),
-    scope_type: group.scope_type || "custom",
-    scope_label: group.label || "Artwork scope",
-    attribute_key: group.attribute_key || "",
-    attribute_value: group.attribute_value || "",
-    screen_id: screen.id || "",
-    view_key: viewKey,
-    role: "artwork_scope_mockup",
-    image_url: imageUrl,
-    status: "approved",
-    source: "scope_generated",
-    generated_at: new Date().toISOString(),
-    artwork_group_id: group.id,
-  };
+  return generatedScopeRow(group, target, imageUrl);
 }
 
 export default function ScopedArtworkMockupGenerator({ template, artworkGroups, selectedVariations, onArtworkGroupsChange }) {
@@ -297,11 +155,8 @@ export default function ScopedArtworkMockupGenerator({ template, artworkGroups, 
   const groups = asArray(artworkGroups);
 
   const targets = useMemo(() => groups.map((group) => {
-    const ids = group.scope_type === "all" ? variations.map((variation) => variation.id) : asArray(group.variation_ids);
-    const scoped = variations.filter((variation) => ids.includes(variation.id));
-    if (!scoped.length) return null;
-    const viewTargets = buildScopeTargets(template, scoped, group);
-    return viewTargets.length ? { group, variations: scoped, viewTargets } : null;
+    const viewTargets = buildScopeTargets(template, variations, group);
+    return viewTargets.length ? { group, viewTargets } : null;
   }).filter(Boolean), [groups, variations, template]);
 
   const readyTargets = targets.filter((target) => target.viewTargets.length);
@@ -320,12 +175,14 @@ export default function ScopedArtworkMockupGenerator({ template, artworkGroups, 
     setProgress({ done: 0, total: totalViews });
 
     try {
+      const invalid = readyTargets.flatMap((target) => target.viewTargets).find((view) => view.error);
+      if (invalid) throw new Error(invalid.error);
       const generated = [];
       let done = 0;
 
       for (const target of readyTargets) {
         for (const viewTarget of target.viewTargets) {
-          const row = await generateScopeView(template, viewTarget.variation, target.group, viewTarget);
+          const row = await generateScopeView(viewTarget.variation, target.group, viewTarget);
           if (row) generated.push(row);
           done += 1;
           setProgress({ done, total: totalViews });
@@ -342,28 +199,10 @@ export default function ScopedArtworkMockupGenerator({ template, artworkGroups, 
         byGroup.get(row.artwork_group_id).push(row);
       });
 
-      const nextGroups = groups.map((group) => {
-        const rows = byGroup.get(group.id) || [];
-        if (!rows.length) return group;
-
-        const generatedKeys = new Set(rows.map((row) => `${row.variation_id}::${row.screen_id}::${row.view_key}`));
-        const existing = asArray(group.variation_mockups).filter((row) => {
-          if (row.source !== "scope_generated") return true;
-          return !generatedKeys.has(`${row.variation_id}::${row.screen_id}::${row.view_key}`);
-        });
-
-        return {
-          ...group,
-          variation_mockups: [...existing, ...rows],
-          primary_mockup_image_url: rows[0]?.image_url || group.primary_mockup_image_url || "",
-          derived_mockup_images: [
-            ...asArray(group.derived_mockup_images).filter((row) => row.source !== "scope_generated"),
-            ...rows,
-          ],
-        };
-      });
-
-      onArtworkGroupsChange(nextGroups);
+      // Publish only a complete batch. A failed upload must leave the previous set intact.
+      onArtworkGroupsChange(groups.map((group) => (
+        replaceGeneratedMockups(group, byGroup.get(group.id) || [])
+      )));
       setLastResult({
         generated: generated.length,
         scopes: readyTargets.length,
@@ -385,7 +224,7 @@ export default function ScopedArtworkMockupGenerator({ template, artworkGroups, 
           <div className="overline mb-1">Artwork-scope mockups</div>
           <h2 className="font-display text-3xl uppercase">Generate from artwork scopes</h2>
           <p className="text-sm text-zinc-400 mt-2 max-w-3xl">
-            Mockups are generated from the artwork actually assigned to a template print view. Sizes never create extra mockups. Each colour uses its own representative template base, and only views with active artwork layers are generated.
+            Only views with active artwork are generated. Sizes share a mockup when their blank image, colour and artwork placement match.
           </p>
         </div>
         <button type="button" className="btn-primary shrink-0" disabled={generating || !readyTargets.length} onClick={generateAll}>

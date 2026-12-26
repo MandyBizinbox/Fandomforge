@@ -178,6 +178,9 @@ export function screenOverrideUrl(source = {}, screen = {}) {
 
 function matchingConfigurationScreen(configuration = {}, wanted = {}, area = {}) {
   const screens = activeRows(configuration.screens);
+  const exactId = wanted.id || area.screen_id;
+  const exact = screens.find((screen) => exactId && String(screen.id) === String(exactId));
+  if (exact) return exact;
   const wantedKeys = [
     wanted.id,
     wanted.view_key,
@@ -200,6 +203,12 @@ function matchingConfigurationScreen(configuration = {}, wanted = {}, area = {})
 function matchingConfigurationArea(configuration = {}, wanted = {}, option = {}) {
   const areas = activeRows(configuration.print_areas);
   const optionId = option?.id ? String(option.id) : "";
+  // Two print areas may have identical view labels and share the same print
+  // option. A concrete area ID must win over both of those fallback matches.
+  const exact = areas.find((area) => wanted.id && String(area.id) === String(wanted.id));
+  if (exact && (!optionId || safeArray(exact.allowed_print_option_ids).map(String).includes(optionId))) {
+    return exact;
+  }
   const wantedKeys = [wanted.id, wanted.area_key, wanted.view_key, wanted.screen_view, wanted.name]
     .filter(Boolean)
     .map(normaliseProductionKey);

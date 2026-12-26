@@ -13,6 +13,7 @@ import hmac
 import hashlib
 import asyncio
 from pymongo.errors import DuplicateKeyError
+from copy import deepcopy
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
@@ -3375,8 +3376,42 @@ def _template_variation_to_product_variation(variation: dict, submitted: Optiona
 
     template_variation_id = variation.get("id") or submitted.get("template_variation_id")
 
+    # Preserve the editor's variation gallery, not the product-wide cover.
+    # Only carry references for this variation; do not copy arbitrary submitted
+    # pricing, review or manufacturing fields into the normalized model.
+    identities = {str(key) for key in (template_variation_id, submitted.get("id")) if key}
+    mockups = []
+    for row in submitted.get("variation_mockups") or []:
+        if not isinstance(row, dict) or not isinstance(row.get("image_url"), str) or not row["image_url"].strip():
+            continue
+        owners = row.get("variation_ids") or [row.get("variation_id")]
+        if not isinstance(owners, list) or not any(str(key) in identities for key in owners if key):
+            continue
+        # The group holds the full assignment. Do not duplicate the entire
+        # size run or arbitrary client-supplied metadata on every SKU.
+        mockups.append({
+            **{key: row[key] for key in (
+                "id", "image_url", "screen_id", "view_key", "artwork_group_id", "source", "role"
+            ) if isinstance(row.get(key), str)},
+            "variation_id": template_variation_id,
+            "variation_ids": [template_variation_id] if template_variation_id else [],
+        })
+    if submitted.get("variation_mockups"):
+        images = list(dict.fromkeys(row["image_url"] for row in mockups))
+        primary = submitted.get("primary_mockup_image_url")
+        if primary not in images:
+            primary = images[0] if images else None
+    else:
+        primary = submitted.get("primary_mockup_image_url") or submitted.get("mockup_image_url")
+        images = list(dict.fromkeys(url for url in [primary, *(submitted.get("mockup_images") or [])] if url))
+        primary = images[0] if images else None
+
     return ProductVariation(
         id=submitted.get("id") or template_variation_id or uid(),
+        primary_mockup_image_url=primary,
+        mockup_image_url=primary,
+        mockup_images=images,
+        variation_mockups=mockups,
         template_variation_id=template_variation_id,
         sku=submitted.get("sku") or variation.get("sku") or uid()[:8].upper(),
         stock_status=submitted.get("stock_status") or "made_to_order",
@@ -9212,7 +9247,9 @@ class TemplateVariationPatch(BaseModel):
     base_blank_cost: Optional[float] = None
     supplier_sku: Optional[str] = None
     image_url: Optional[str] = None
-    mockup_screen_overrides: Optional[Dict[str, str]] = None
+    # PATCH is sparse. A null value removes that screen only. Full-template
+    # and bulk replacement routes continue to accept complete snapshots.
+    mockup_screen_overrides: Optional[Dict[str, Optional[str]]] = None
     enabled: Optional[bool] = None
     sort_order: Optional[int] = None
     status: Optional[str] = None
@@ -9231,6 +9268,61 @@ class TemplatePrintAreaPatch(BaseModel):
     height_mm: Optional[float] = None
     allowed_print_option_ids: Optional[List[str]] = None
     notes: Optional[str] = None
+
+
+def _apply_variation_view_patch(template: dict, variation: dict, patch: dict) -> dict:
+    """Change named screens only, keeping compiled V3 screens and legacy overrides in sync."""
+    overrides = dict(variation.get("mockup_screen_overrides") or {})
+    area_overrides = dict(variation.get("print_area_overrides") or {})
+    config_key = "__production_configuration__"
+    stored = area_overrides.get(config_key)
+    compiled = isinstance(stored, dict)
+    if compiled and (template.get("variation_inheritance") or {}).get("mode") == "attribute" and patch:
+        raise HTTPException(status_code=409, detail="Edit the owning image profile or switch to individual production.")
+    field = "screens" if not compiled or "screens" in stored else "mockup_screens"
+    screens = [dict(item) for item in (stored.get(field) or [])] if compiled else []
+    defaults = template.get("mockup_screens") or []
+    views = screens if compiled else defaults
+    screen_ids = {row.get("id") for row in views}
+    touched = set()
+    for raw_key, value in patch.items():
+        key = raw_key.strip()
+        if not key:
+            raise HTTPException(status_code=422, detail="A screen key cannot be empty")
+        matches = [row for row in views if row.get("id") == key]
+        if not matches:
+            matches = [row for row in views if key in (
+                row.get("view_key"), row.get("view"), row.get("name"), row.get("screen_view")
+            )]
+        if len(matches) > 1 or (not matches and compiled):
+            raise HTTPException(status_code=422, detail="Specify a single configured screen ID")
+        screen = matches[0] if matches else {}
+        screen_id = screen.get("id") or key
+        if screen_id in touched:
+            raise HTTPException(status_code=422, detail="A screen was supplied more than once")
+        touched.add(screen_id)
+        # Never remove a sibling's override through a shared legacy alias.
+        for alias in ("view_key", "view", "name", "screen_view"):
+            name = screen.get(alias)
+            if name and name not in screen_ids and sum(
+                name in (item.get("view_key"), item.get("view"), item.get("name"), item.get("screen_view"))
+                for item in views
+            ) == 1:
+                overrides.pop(name, None)
+        image = (value or "").strip()
+        if image:
+            overrides[screen_id] = image
+        else:
+            overrides.pop(screen_id, None)
+        if compiled:
+            anchor = next((item for item in defaults if item.get("id") == screen_id), {})
+            screen["image_url"] = image or anchor.get("image_url") or variation.get("image_url") or ""
+
+    result = {**variation, "mockup_screen_overrides": overrides}
+    if compiled:
+        area_overrides[config_key] = {**stored, field: screens}
+        result["print_area_overrides"] = area_overrides
+    return result
 
 
 def _normalize_template_nested_lists(template: dict) -> dict:
@@ -9275,11 +9367,16 @@ async def admin_update_template_variation(
         raise HTTPException(status_code=404, detail="Product template not found")
 
     updates = payload.model_dump(exclude_none=True)
+    screen_patch = updates.pop("mockup_screen_overrides", None)
+    original_rows = existing.get("variations") or []
     changed = False
-    variations = existing.get("variations", []) or []
+    variations = list(original_rows)
     for idx, variation in enumerate(variations):
         if variation.get("id") == variation_id:
-            variations[idx] = {**variation, **updates}
+            updated = {**variation, **updates}
+            if screen_patch is not None:
+                updated = _apply_variation_view_patch(existing, updated, screen_patch)
+            variations[idx] = updated
             changed = True
             break
 
@@ -9287,8 +9384,17 @@ async def admin_update_template_variation(
         raise HTTPException(status_code=404, detail="Template variation not found")
 
     existing["variations"] = variations
-    normalized = _normalize_template_nested_lists(existing)
-    await db.product_templates.update_one({"id": template_id}, {"$set": normalized})
+    normalized = _normalize_template_nested_lists(deepcopy(existing))
+    # Do not silently overwrite a concurrent full-template save or sibling update.
+    guard = {"id": template_id, "variations": original_rows}
+    if "updated_at" in existing:
+        guard["updated_at"] = existing["updated_at"]
+    result = await db.product_templates.update_one(
+        guard,
+        {"$set": {"variations": normalized["variations"], "updated_at": normalized["updated_at"]}},
+    )
+    if not result.matched_count:
+        raise HTTPException(status_code=409, detail="Template variations changed. Reload before retrying.")
     doc = await db.product_templates.find_one({"id": template_id}, {"_id": 0})
     return ProductTemplate(**doc)
 

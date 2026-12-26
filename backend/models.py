@@ -958,6 +958,11 @@ class ProductVariation(BaseModel):
     effective_selling_price: Optional[float] = None
     effective_creator_amount: Optional[float] = None
     manual_pricing_override_active: bool = False
+    # Keep exact-variation galleries through creator save, edit and public reload.
+    primary_mockup_image_url: Optional[str] = None
+    mockup_image_url: Optional[str] = None
+    mockup_images: List[str] = Field(default_factory=list)
+    variation_mockups: List[Dict[str, Any]] = Field(default_factory=list)
     attribute_values: Dict[str, str] = Field(default_factory=dict)
     size: Optional[str] = ""
     color: Optional[str] = ""

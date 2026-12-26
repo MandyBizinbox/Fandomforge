@@ -27,6 +27,7 @@ import {
 } from "../../lib/creatorProductPublishing";
 import { templateReadiness } from "../../lib/templateReadiness";
 import ScopedProductArtworkStudio from "./ScopedProductArtworkStudio";
+import { assignScopeMockups } from "./scopeMockupTargets";
 import ScopedArtworkMockupGenerator from "./ScopedArtworkMockupGenerator";
 import CreatorArtworkScopesPanel from "./CreatorArtworkScopesPanel";
 import CreatorLayersPanel from "./CreatorLayersPanel";
@@ -637,24 +638,7 @@ export default function CreatorProductStudio({ mode = "creator", backTo }) {
     const baseVariations = hasVariations
       ? buildProductVariations(selectedTemplate, form.selected_template_variation_ids, form.variation_price_overrides)
       : [buildStandardProductVariation(selectedTemplate)];
-    const mockupMap = new Map();
-    form.artwork_groups
-      .flatMap((group) => asArray(group.variation_mockups))
-      .filter((mockup) => mockup?.image_url)
-      .forEach((mockup) => {
-        const ids = asArray(mockup.variation_ids).length ? asArray(mockup.variation_ids) : [mockup.variation_id];
-        ids.filter(Boolean).forEach((id) => mockupMap.set(id, [...(mockupMap.get(id) || []), mockup]));
-      });
-    const variations = baseVariations.map((variation) => {
-      const mockups = mockupMap.get(variation.template_variation_id || variation.id) || [];
-      return {
-        ...variation,
-        variation_mockups: mockups,
-        mockup_images: mockups.map((item) => item.image_url).filter(Boolean),
-        mockup_image_url: mockups[0]?.image_url || "",
-        primary_mockup_image_url: mockups[0]?.image_url || "",
-      };
-    });
+    const variations = assignScopeMockups(baseVariations, form.artwork_groups);
     const selectedGallery = asArray(form.mockup_images).filter(Boolean);
     const primaryMockup = selectedGallery.includes(form.primary_mockup_image_url)
       ? form.primary_mockup_image_url

@@ -130,21 +130,24 @@ export function resolveArtworkGroup(product = {}, variation = null) {
   if (!variation || groups.length === 0) return null;
 
   const attrs = getVariationAttributes(variation);
+  const ids = [variation.template_variation_id, variation.id].filter(Boolean);
+  const applies = (group) => group.variation_ids.some((id) => ids.includes(id));
+  const explicitlyExcluded = (group) => Array.isArray(group.variation_ids) && group.variation_ids.length && !applies(group);
 
   const exactVariation = groups.find((group) => {
     if (!Array.isArray(group.variation_ids)) return false;
-    return group.variation_ids.includes(variation.id) && ["variation", "custom"].includes(group.scope_type);
+    return applies(group) && ["variation", "custom"].includes(group.scope_type);
   });
   if (exactVariation) return exactVariation;
 
   const customVariation = groups.find((group) => {
     if (!Array.isArray(group.variation_ids)) return false;
-    return group.variation_ids.includes(variation.id);
+    return applies(group);
   });
   if (customVariation) return customVariation;
 
   const attributeMatch = groups.find((group) => {
-    if (group.scope_type !== "attribute") return false;
+    if (group.scope_type !== "attribute" || explicitlyExcluded(group)) return false;
     if (!group.attribute_key || group.attribute_value === undefined || group.attribute_value === null) return false;
     return attrs[group.attribute_key] === group.attribute_value;
   });
@@ -153,13 +156,13 @@ export function resolveArtworkGroup(product = {}, variation = null) {
   const colourValue = getVariationColour(variation);
   if (colourValue) {
     const colourMatch = groups.find((group) => {
-      if (group.scope_type !== "attribute") return false;
+      if (group.scope_type !== "attribute" || explicitlyExcluded(group)) return false;
       return isColourKey(group.attribute_key) && String(group.attribute_value) === String(colourValue);
     });
     if (colourMatch) return colourMatch;
   }
 
-  return groups.find((group) => group.scope_type === "all") || groups[0] || null;
+  return groups.find((group) => group.scope_type === "all") || null;
 }
 
 export function getFallbackProductImages(product = {}) {
@@ -172,25 +175,57 @@ export function getFallbackProductImages(product = {}) {
   ]);
 }
 
+function variationImages(row) {
+  return uniqueValues([
+    row.primary_mockup_image_url,
+    row.mockup_image_url,
+    ...(row.mockup_images || []),
+    ...(row.variation_mockups || []).map((image) => image?.image_url),
+  ]);
+}
+
+function groupRows(group) {
+  return [...(group.variation_mockups || []), ...(group.derived_mockup_images || [])]
+    .filter((row) => row?.image_url);
+}
+
 export function getProductGalleryImages(product = {}, variation = null) {
-  const explicitStorefrontImages = uniqueValues([
+  const selected = uniqueValues([
     product.primary_mockup_image_url,
     product.mockup_image_url,
     ...(product.mockup_images || []),
   ]);
+  // Product cards and a gallery without a selection keep the creator's ordering.
+  if (!variation) return selected.length ? selected : getFallbackProductImages(product);
 
-  if (explicitStorefrontImages.length) {
-    return explicitStorefrontImages;
-  }
-
-  const group = resolveArtworkGroup(product, variation);
-  const groupImages = group ? getGroupMockups(group) : [];
-
-  return uniqueValues([
-    ...groupImages,
-    product.product_image_url,
-    product.mockup_url,
+  const ids = [variation.template_variation_id, variation.id].filter(Boolean);
+  const matches = (row) => {
+    const owners = Array.isArray(row.variation_ids) && row.variation_ids.length ? row.variation_ids : [row.variation_id];
+    return owners.some((id) => id && ids.includes(id));
+  };
+  const groups = product.artwork_groups || [];
+  const mapped = groups.flatMap(groupRows);
+  const exact = uniqueValues([
+    ...variationImages(variation),
+    ...mapped.filter(matches).map((row) => row.image_url),
   ]);
+  const owned = new Set([
+    ...(product.variations || []).flatMap(variationImages),
+    ...groups.filter((group) => group.scope_type !== "all").flatMap(getGroupMockups),
+    ...mapped.filter((row) => row.variation_id || row.variation_ids?.length).map((row) => row.image_url),
+  ]);
+  // Do not reintroduce another size's generated cover via the product gallery.
+  const shared = selected.filter((url) => !owned.has(url));
+  const group = resolveArtworkGroup(product, variation);
+  const legacy = group && !groupRows(group).length
+    ? getGroupMockups(group).filter((url) => group.scope_type !== "all" || !owned.has(url))
+    : [];
+  const fallback = [product.product_image_url, product.mockup_url].filter((url) => !owned.has(url));
+  if (exact.length) return uniqueValues([...exact, ...shared]);
+  if (legacy.length && (group.scope_type !== "all" || !shared.length)) {
+    return uniqueValues([...legacy, ...shared]);
+  }
+  return shared.length ? shared : uniqueValues(fallback);
 }
 
 export function getProductPrimaryImage(product = {}, variation = null) {
