@@ -84,6 +84,54 @@ def sanitise_product_payload(data: dict) -> dict:
     return payload
 
 
+def restore_scoped_variation_mockups(payload: dict) -> dict:
+    """Project explicit artwork-group assignments onto exact template variations.
+
+    The input is already stripped of client-side duplicate galleries. Never
+    infer ownership from a product cover, size, colour or a group-wide image.
+    """
+    selected = set(payload.get("selected_template_variation_ids") or [])
+    for variation in payload.get("variations") or []:
+        identity = variation.get("template_variation_id")
+        if not identity or (selected and identity not in selected):
+            continue
+        mockups = []
+        for group in payload.get("artwork_groups") or []:
+            if hasattr(group, "model_dump"):
+                group = group.model_dump()
+            if not isinstance(group, dict):
+                continue
+            scope = group.get("variation_ids") or []
+            if scope and (not isinstance(scope, list) or identity not in scope):
+                continue
+            for row in group.get("variation_mockups") or []:
+                if not isinstance(row, dict):
+                    continue
+                owners = row.get("variation_ids") or [row.get("variation_id")]
+                image = row.get("image_url")
+                if not isinstance(owners, list) or identity not in owners:
+                    continue
+                if not isinstance(image, str) or not image.strip():
+                    continue
+                mockups.append({
+                    **{key: row[key] for key in (
+                        "id", "image_url", "screen_id", "view_key", "source", "role"
+                    ) if isinstance(row.get(key), str)},
+                    "artwork_group_id": group.get("id"),
+                    "variation_id": identity,
+                    "variation_ids": [identity],
+                })
+        if mockups:
+            images = list(dict.fromkeys(row["image_url"] for row in mockups))
+            variation.update(
+                variation_mockups=mockups,
+                mockup_images=images,
+                mockup_image_url=images[0],
+                primary_mockup_image_url=images[0],
+            )
+    return payload
+
+
 def strip_server_owned_product_fields(data: dict) -> dict:
     """Remove fields supplied explicitly by create/update route ownership."""
     cleaned = dict(data or {})
@@ -104,13 +152,13 @@ async def normalize_builder_product_payload(
     """Run the canonical Builder save pipeline exactly once.
 
     Order matters and is explicit here:
-    1. remove generated variation mockup payloads that belong to artwork groups;
+    1. strip duplicate variation galleries and project explicit artwork-group assignments;
     2. run the established template/product core normalizer;
     3. apply authoritative Manufacturing Rules;
     4. remove route-owned fields before Product model construction;
     5. preserve Builder pricing/edit state that must round-trip through Mongo.
     """
-    clean_input = sanitise_product_payload(data)
+    clean_input = restore_scoped_variation_mockups(sanitise_product_payload(data))
     try:
         normalized = await core_normalizer(
             db=db,
