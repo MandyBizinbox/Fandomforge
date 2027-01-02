@@ -134,3 +134,62 @@ class ProductMockupRoundTripTests(TestCase):
         )
         self.assertEqual(row["primary_mockup_image_url"], "/one.png")
         self.assertEqual(row["mockup_images"], ["/one.png", "/two.png"])
+
+
+class CanonicalSaveBoundaryTests(IsolatedAsyncioTestCase):
+    async def test_create_and_edit_preserve_group_owned_galleries(self):
+        import product_normalization_service as service
+
+        ids = ("black-m", "black-xl", "white-m")
+        template_rows = [{"id": key, "attributes": {"Size": key}} for key in ids]
+        template = {"id": "tee", "variations": template_rows}
+        db = SimpleNamespace(
+            product_templates=SimpleNamespace(find_one=AsyncMock(return_value=template)),
+            print_options=SimpleNamespace(find=lambda *args: SimpleNamespace(
+                to_list=AsyncMock(return_value=[]))),
+        )
+
+        async def core_normalizer(**kwargs):
+            data = kwargs["data"]
+            return {**data, "variations": routes._template_product_variations_with_overrides(
+                data["variations"], template_rows)}
+
+        async def manufacturing_rules(db, data, **kwargs):
+            return {**data, "manufacturing_validation_status": "valid"}
+
+        payload = {
+            "template_id": "tee",
+            "band_id": "untrusted",
+            "selected_template_variation_ids": list(ids),
+            "variations": [
+                {"id": "shop-" + key, "template_variation_id": key,
+                 "mockup_images": ["/wrong.png"], "price_override": 199}
+                for key in ids
+            ],
+            "artwork_groups": [{
+                "id": "shared-artwork", "variation_ids": list(ids),
+                "variation_mockups": [
+                    {"image_url": "/" + key + ".png", "variation_ids": [key]}
+                    for key in ids
+                ],
+            }],
+        }
+        original = deepcopy(payload)
+        with patch.object(service, "apply_production_rules",
+                          side_effect=manufacturing_rules) as rules:
+            for editing in (False, True):
+                data = deepcopy(payload)
+                if editing:
+                    data["id"] = "existing-product"
+                result = await service.normalize_builder_product_payload(
+                    db=db, data=data, creator={}, user=None,
+                    allow_admin_publish=False, core_normalizer=core_normalizer)
+                rows = [ProductVariation.model_validate(row).model_dump()
+                        for row in result["variations"]]
+                self.assertEqual([row["mockup_images"] for row in rows],
+                                 [["/" + key + ".png"] for key in ids])
+                self.assertEqual([row["price_override"] for row in rows], [199] * 3)
+                self.assertNotIn("band_id", result)
+                self.assertEqual(result["manufacturing_validation_status"], "valid")
+            self.assertEqual(rules.await_count, 2)
+        self.assertEqual(payload, original)
